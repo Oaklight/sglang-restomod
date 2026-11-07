@@ -117,3 +117,57 @@ def test_a_replicated_linear_stays_out_until_its_router_ab():
     layer.weight = torch.nn.Parameter(torch.zeros(512, 2560, dtype=torch.bfloat16))
     assert not comp._admitted("model.layers.0.mlp.gate", layer)
     assert comp.refusal_reason("model.layers.0.mlp.gate", layer) == "replicated"
+
+
+def test_pad_plan_covers_the_hyper_connection_widths():
+    # 320 wide, 10240 in: the Flash-Next hyper-connection pair. 384 is the next
+    # 128 multiple and costs 20%.
+    assert comp.pad_plan(320, 10240) == (384, 10240)
+    assert comp.pad_plan(10240, 320) == (10240, 384)
+    # 864 and 1076 are the attention projections; both pad by under 8%.
+    assert comp.pad_plan(864, 1152) == (896, 1152)
+    assert comp.pad_plan(1152, 1076) == (1152, 1152)
+
+
+def test_pad_plan_refuses_a_shape_that_wastes_too_much():
+    # 160 -> 256 is +60%, 24 -> 128 is +433%; neither is worth the padding.
+    assert comp.pad_plan(160, 2560) is None
+    assert comp.pad_plan(24, 2560) is None
+    # 288 -> 384 is +33%, still over the limit.
+    assert comp.pad_plan(1152, 288) is None
+
+
+def test_pad_plan_is_none_for_a_shape_that_already_fits():
+    assert comp.pad_plan(256, 256) is None
+
+
+def test_a_plain_linear_with_a_padded_shape_is_admitted_for_padding():
+    layer = torch.nn.Linear(2560, 320).to(torch.bfloat16)
+    assert not comp._admitted("model.layers.0.hc.down", layer)
+    assert comp._pad_admitted("model.layers.0.hc.down", layer)
+
+
+def test_padding_never_touches_experts_or_the_lm_head():
+    expert = torch.nn.Linear(10240, 320).to(torch.bfloat16)
+    assert not comp._pad_admitted("model.layers.0.mlp.experts.0.down", expert)
+    assert not comp._pad_admitted("lm_head", expert)
+
+
+def test_padding_refuses_a_linear_base_layer():
+    # LinearBase forwards are fused in the engine; a padded weight would
+    # disagree with the slicing the engine does.
+    class _Base(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.zeros(320, 2560, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.quant_method = _UnquantizedLinearMethod()
+            self.output_size_per_partition = 320
+
+        def forward(self, x):
+            return x
+
+    layer = _Base()
+    assert comp._is_linear_base(layer)
+    assert not comp._pad_admitted("model.layers.0.hc.down", layer)

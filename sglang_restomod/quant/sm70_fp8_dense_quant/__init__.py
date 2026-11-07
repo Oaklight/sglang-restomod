@@ -48,6 +48,10 @@ SKIP_SUFFIX = ("lm_head",)
 # now. The RowParallelLinear family is the group this component was missing.
 SKIP_TYPES = ("ReplicatedLinear",)
 ENV_DETAILS = "SGLANG_SM70_FP8_DENSE_QUANT_DETAILS"
+# A padded shape may grow only by this fraction. The block is 128, so a 320-wide
+# hyper-connection projection needs 384 rows (+20%); a 160-wide one would need
+# 256 (+60%) and is refused.
+PAD_LIMIT = 0.25
 
 _LINEAR_BASE = None
 _LINEAR_BASE_READY = False
@@ -78,6 +82,45 @@ def _admitted(name: str, module) -> bool:
         return False
     n, k = weight.shape
     return n % BLOCK == 0 and k % BLOCK == 0
+
+
+def pad_plan(n: int, k: int) -> tuple[int, int] | None:
+    """Shape to pad to, when the 128 block forces it and the waste is small.
+
+    Zero padding is exact: extra K columns contribute zero products, extra N
+    rows are dropped from the output. Only plain ``nn.Linear`` modules take
+    this path; ``LinearBase`` forward methods are fused in the engine and a
+    padded weight would silently disagree with their slicing.
+    """
+    n_pad = (n + BLOCK - 1) // BLOCK * BLOCK
+    k_pad = (k + BLOCK - 1) // BLOCK * BLOCK
+    if (n_pad, k_pad) == (n, k):
+        return None
+    if n_pad * k_pad > n * k * (1.0 + PAD_LIMIT):
+        return None
+    return n_pad, k_pad
+
+
+def _pad_admitted(name: str, module) -> bool:
+    """Whether a module refused by shape may be converted through zero padding."""
+    if not name:
+        return False
+    if any(part in name for part in SKIP_PREFIX):
+        return False
+    if any(name.endswith(suffix) for suffix in SKIP_SUFFIX):
+        return False
+    if type(module).__name__ in SKIP_TYPES:
+        return False
+    if _is_linear_base(module) or not isinstance(module, torch.nn.Linear):
+        return False
+    weight = getattr(module, "weight", None)
+    if weight is None or weight.dim() != 2:
+        return False
+    if weight.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if getattr(module, "weight_block_size", None) == [BLOCK, BLOCK]:
+        return False
+    return pad_plan(*weight.shape) is not None
 
 
 def _is_linear_base(module) -> bool:
@@ -111,14 +154,44 @@ def _plain_linear_forward(self, x):
     return self.quant_method.apply(self, x, self.bias)
 
 
-def convert(module) -> bool:
-    """Quantize one admitted layer in place and point it at the FP8 method."""
+def _padded_linear_forward(self, x):
+    """Forward for a zero-padded ``nn.Linear``: pad K in, slice N out.
+
+    The prepared weight is not (N, K) any more - the TurboMind layout packs it -
+    so the padded input width is recorded on the module, not read off the
+    parameter.
+    """
+    k = self.sm70_fp8_padded_in_features
+    if x.shape[-1] != k:
+        pad = torch.zeros(
+            *x.shape[:-1], k - x.shape[-1], dtype=x.dtype, device=x.device
+        )
+        x = torch.cat((x, pad), dim=-1)
+    out = self.quant_method.apply(self, x, self._sm70_pad_bias)
+    return out[..., : self.sm70_fp8_out_features]
+
+
+def convert(module, plan: tuple[int, int] | None = None) -> bool:
+    """Quantize one admitted layer in place and point it at the FP8 method.
+
+    With ``plan``, the weight is copied into a zero-padded [n_pad, k_pad]
+    buffer first and the forward pads the input and slices the output.
+    """
     from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
     from sglang_restomod.quant.sm70_fp8_lm_head import _quantize
 
     plain = not _is_linear_base(module)
-    q, scale = _quantize(module.weight.data.to(torch.float16))
+    weight = module.weight.data.to(torch.float16)
+    out_features = weight.shape[0]
+    if plan is not None:
+        n_pad, k_pad = plan
+        padded = torch.zeros(
+            (n_pad, k_pad), dtype=weight.dtype, device=weight.device
+        )
+        padded[: weight.shape[0], : weight.shape[1]] = weight
+        weight = padded
+    q, scale = _quantize(weight)
 
     class _Config:
         weight_block_size = [BLOCK, BLOCK]
@@ -135,26 +208,49 @@ def convert(module) -> bool:
     module.input_size_per_partition = q.shape[1]
     module.quant_method = method
     method.process_weights_after_loading(module)
-    if plain:
+    if plan is not None:
+        bias = getattr(module, "bias", None)
+        padded_bias = None
+        if bias is not None:
+            padded_bias = torch.zeros(
+                q.shape[0], dtype=bias.dtype, device=bias.device
+            )
+            padded_bias[: bias.shape[0]] = bias
+        module._sm70_pad_bias = padded_bias
+        module.sm70_fp8_out_features = out_features
+        module.sm70_fp8_padded_in_features = plan[1]
+        module.forward = _padded_linear_forward.__get__(module, type(module))
+    elif plain:
         module.forward = _plain_linear_forward.__get__(module, type(module))
     return True
 
 
 def quantize_dense_linears(model) -> tuple[int, int]:
-    """Convert every admitted layer; return (converted, refused)."""
-    converted = refused = 0
+    """Convert every admitted layer; return (converted, refused).
+
+    A layer whose shape misses the 128 block is tried again through a
+    zero-padded weight when ``pad_plan`` admits the waste, which is the only
+    route the hyper-connection low-rank projections (320 wide) have.
+    """
+    converted = refused = padded = 0
     for name, module in model.named_modules():
-        if not _admitted(name, module):
+        plan = None
+        if _admitted(name, module):
+            pass
+        elif _pad_admitted(name, module):
+            plan = pad_plan(*module.weight.shape)
+        else:
             continue
         try:
-            convert(module)
+            convert(module, plan)
             converted += 1
+            padded += plan is not None
         except Exception as exc:  # noqa: BLE001 - one bad layer must not stop the rest
             refused += 1
             logger.warning(
                 "sm70_fp8_dense_quant: %s stays on its original path (%s)", name, exc
             )
-    return converted, refused
+    return converted, refused, padded
 
 
 def weight_holder_types(model) -> dict[str, int]:
@@ -278,11 +374,12 @@ def install() -> bool:
             ):
                 for line in admission_details(self.model):
                     logger.info("sm70_fp8_dense_quant: %s", line)
-            converted, refused = quantize_dense_linears(self.model)
+            converted, refused, padded = quantize_dense_linears(self.model)
             logger.info(
-                "sm70_fp8_dense_quant: %d dense linears quantized to block FP8, "
-                "%d refused; admission by type: %s",
+                "sm70_fp8_dense_quant: %d dense linears quantized to block FP8 "
+                "(%d through zero padding), %d refused; admission by type: %s",
                 converted,
+                padded,
                 refused,
                 report,
             )
