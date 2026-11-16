@@ -11,16 +11,22 @@ served arm), so decode-only differences are out of scope this round and are name
 as excluded rather than omitted: TileLang GEMV (#301), QPN8 (#306), MTP draft
 graphs, and the M=1 GEMV plans.
 
+Also excluded, and provably so from the configuration rather than by fiat:
+**`max_num_batched_tokens 8192` versus our chunk 4096**. A 4096-token request is
+a single chunk in both configurations, so the setting cannot move this
+comparison. The exclusion needs no window and does not weaken with time.
+
 ## What is measured, and from where
 
-| number | value | source | valid? |
+| number | value | source | anchor quality |
 |---|---|---|---|
-| 1Cat prefill | 4825 tok/s (849 ms, 4121 prompt tokens) | this lane, lambda1 GPUs 4-7, 2026-11-15 ~08:44, median of 3, run 0 discarded (JIT; spread 47.5% with it) | **host and window differ from ours** |
-| our prefill, served arm | 4001 tok/s (1030 ms) | lambda4 4-7, 2026-11-16, performance-tuner's arm | same host as no 1Cat arm |
+| 1Cat prefill | 4825 tok/s (849 ms, 4121 prompt tokens) | this lane, lambda1 GPUs 4-7, 2026-11-15 ~08:44, median of 3, run 0 discarded (JIT) | raw spread **47.5%** before discarding run 0; a median from three runs at that spread is a **weaker anchor** than one at 1.5% |
+| our prefill, served arm | 4001 tok/s (1030 ms) | lambda4 4-7, 2026-11-16, performance-tuner's arm | spread 1.5% |
 
-The 17.1% therefore compares **lambda1 yesterday morning** against **lambda4
-today**. Under the protocol that is a ratio awaiting controls, not a gap. Nothing
-in this page treats it as a measured deficit.
+Both sides are treated the same way (run 0 dropped after JIT), so the *method* is
+fair; the *anchors* are not equally strong, and the table says so. The 17.1%
+compares **lambda1 yesterday morning** against **lambda4 today**: under the
+protocol that is a ratio awaiting controls, not a gap.
 
 ## Artifact fact 1 — their arithmetic is not the cheaper class
 
@@ -69,19 +75,32 @@ norm/act-quant, and we run eager prefill with separate norm and quant kernels.
 | 1 | Dense path: our fp8 W8A16 + bf16 remnants vs their fp16 `s884gemm` | our family table: fp8_dense 89.5 ms + volta_gemm 107.0 ms = 196.5 ms of an 844.4 ms window (23.3%); their dense is fp16 per the ignore list | direction **unknown**; if fp8 is the slower arithmetic at M=4096, matching fp16 efficiency buys up to ~10% | not yet tested | 196.5 ms is the bucket; ~10% of prefill is the ceiling if the delta is the whole bucket |
 | 2 | Prefill piecewise CUDA graph (`FULL_AND_PIECEWISE`, range to 8193) vs our `--cuda-graph-backend-prefill=disabled` | their launch log; our flag | launch overhead only | not yet tested | **≤64.7 ms (7.7%)** from our union measurement |
 | 3 | Compile fusions `norm_quant`, `act_quant` vs our separate norm + quant | their launch log: `Enabled custom fusions: norm_quant, act_quant`; our norm family 28.7 ms (3.4%) | fuses two kernels per norm site | not yet tested | ~3% of the window |
-| 4 | `max_num_batched_tokens 8192` vs our chunk 4096 | both launch configs | none for a 4096-token request — one chunk either way | excluded | — |
 
-## The one I would test first
+The chunk-size difference is not a row: it is excluded above, on the
+configuration, for every request of this size.
 
-**#1, the dense path**, not #2. Reason: #2's ceiling is already fixed at 7.7% by
-our own union measurement, so the best possible outcome is bounded and small;
-#1's bucket is 23.3% of the window and its **direction is genuinely unknown** —
-our fp8 may be winning or losing at this M, and nobody has measured which. It is
-a one-flag A/B on the same arm (`fp8_dense` off for the dense linears) in one
-window, and its outcome decides whether the next work is a kernel fix or nothing.
+## The order, decided
 
-If the lead prefers the launch-side cost settled first because it is one flag and
-one line, #2 is also a same-window A/B; the table carries whichever is chosen.
+**Window 1 — prefill CUDA graph** (`--cuda-graph-backend-prefill` on/off), ceiling
+**≤7.7%** stated before the number arrives. **Window 2 — dense path**
+(`fp8_dense` on/off for the dense linears), ceiling **≤10%**.
+
+Graph first is a cost decision, not a ceiling decision: #1 has the larger ceiling
+(23.3% bucket, ~10%) but needs a configuration arm, while #2 is one launch flag
+with no rebuild and settles a lead the coordinator named. Cheap-and-capped first
+is the right way to spend the first window when the day is short. If window 1
+comes back at ~0, that is a clean negative with a stated detection floor, and #1
+gets window 2 with its own control.
+
+Both windows run on lambda4 4-7, each with its own same-window control, one arm
+per window. **They are not combined into one launch to save a window** — an arm
+whose window contained another arm is void, and that is the rule the study is
+built on.
+
+If the dense direction turns out to be in our favour, the row becomes evidence
+that our fp8 is already the right choice at this M, which is worth as much as a
+regression: it closes the last open candidate rather than leaving a story about
+precision standing.
 
 ## What this page does not say
 
