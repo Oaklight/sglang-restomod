@@ -9,10 +9,11 @@
 [upstream]
 repo = "sgl-project/sglang"
 kind = "tag"
-ref = "v0.5.23"
-commit = "297e54fd105e974cdf401e5b4d20253a22c16f90"
-pypi_version = "0.5.23"
-pinned_at = "2026-11-06"
+ref = "v1.0.0"
+commit = "168f85b3a1d85935da845cef2dd7fdd777329db1"
+pypi_version = "1.0.0"
+pinned_at = "2026-12-07"
+
 
 
 # Kernel sources are not vendored by hand any more. They arrive through a git
