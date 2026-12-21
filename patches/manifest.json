@@ -1,5 +1,5 @@
 {
-  "upstream": "297e54fd105e974cdf401e5b4d20253a22c16f90",
+  "upstream": "48602b700b00aab999a28a1925c8012bec4c604a",
   "patches": {
     "0001-hicache-openssl-fallback.patch": {
       "paths": [
